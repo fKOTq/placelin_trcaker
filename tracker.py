@@ -6,8 +6,6 @@ import urllib.parse
 import requests
 
 # === НАСТРОЙКИ ===
-# Для GitHub Actions значения подтянутся автоматически из Secrets.
-# Для запуска на компе или телефоне вставь ключ и тег прямо вместо текста в кавычках.
 API_KEY = os.getenv("BS_API_KEY", "ВСТАВЬ_СЮДА_API_КЛЮЧ")
 CLUB_TAG = os.getenv("CLUB_TAG", "#ВСТАВЬ_ТЕГ_КЛУБА")
 
@@ -17,6 +15,17 @@ USE_PROXY = os.getenv("USE_PROXY", "true").lower() == "true"
 
 # Игнорировать ли дружеские бои (True — не учитывать, False — учитывать)
 IGNORE_FRIENDLY = True
+
+# Игнорировать ли карты из Мап Мейкера (обычно приходят с event.id == 0)
+IGNORE_MAP_MAKER = False
+
+# Кооперативные PvE-режимы, где участники в API часто лежат в общем списке players
+PVE_COOP_MODES = {
+    "bossFight",
+    "roboRumble",
+    "superCityRampage",
+    "lastStand",
+}
 
 BASE_URL = (
     "https://bsproxy.royaleapi.dev/v1"
@@ -47,33 +56,40 @@ def encode_tag(tag: str) -> str:
     return urllib.parse.quote(normalize_tag(tag))
 
 
-def api_get(endpoint: str) -> dict | None:
+def api_get(endpoint: str, retries: int = 2) -> dict | None:
     headers = {
         "Authorization": f"Bearer {API_KEY}",
         "Accept": "application/json",
     }
     url = f"{BASE_URL}{endpoint}"
 
-    try:
-        response = requests.get(url, headers=headers, timeout=15)
-    except requests.RequestException as err:
-        print(f"Ошибка сети при запросе {endpoint}: {err}")
+    for attempt in range(retries + 1):
+        try:
+            response = requests.get(url, headers=headers, timeout=15)
+        except requests.RequestException as err:
+            print(f"Ошибка сети при запросе {endpoint}: {err}")
+            return None
+
+        if response.status_code == 200:
+            return response.json()
+        if response.status_code == 503:
+            print("В Brawl Stars идёт техперерыв (503). Пропускаем этот запуск.")
+            sys.exit(0)
+        if response.status_code == 403:
+            print("Ошибка 403: неверный API-ключ или IP-адрес не добавлен в разрешённые.")
+            sys.exit(1)
+        if response.status_code == 429:
+            if attempt < retries:
+                wait = 3 * (attempt + 1)
+                print(f"Превышен лимит запросов (429), повтор через {wait} сек...")
+                time.sleep(wait)
+                continue
+            print(f"Превышен лимит запросов (429) для {endpoint}, пропускаем.")
+            return None
+
+        print(f"Неожиданный ответ {response.status_code} для {endpoint}")
         return None
 
-    if response.status_code == 200:
-        return response.json()
-    if response.status_code == 503:
-        print("В Brawl Stars идёт техперерыв (503). Пропускаем этот запуск.")
-        sys.exit(0)
-    if response.status_code == 403:
-        print("Ошибка 403: неверный API-ключ или IP-адрес не добавлен в разрешённые.")
-        sys.exit(1)
-    if response.status_code == 429:
-        print("Превышен лимит запросов (429), пауза 3 секунды...")
-        time.sleep(3)
-        return None
-
-    print(f"Неожиданный ответ {response.status_code} для {endpoint}")
     return None
 
 
@@ -95,6 +111,9 @@ def load_existing_matches() -> tuple[list[dict], set[tuple[str, str]]]:
 
 def save_matches(new_rows: list[dict]) -> None:
     file_exists = os.path.exists(MATCHES_FILE)
+    if file_exists and not new_rows:
+        return
+
     with open(MATCHES_FILE, "a", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=MATCH_FIELDS)
         if not file_exists:
@@ -103,7 +122,7 @@ def save_matches(new_rows: list[dict]) -> None:
 
 
 def generate_report(all_rows: list[dict], current_members: dict[str, str]) -> None:
-    # Сначала добавляем всех текущих участников клуба (даже если у них 0 игр)
+    # Добавляем всех текущих участников клуба, даже если у них 0 игр
     stats = {
         tag: {"name": name, "tag": tag, "total": 0, "with_club": 0}
         for tag, name in current_members.items()
@@ -134,25 +153,27 @@ def generate_report(all_rows: list[dict], current_members: dict[str, str]) -> No
             {
                 "Игрок": item["name"],
                 "Тег": item["tag"],
-                "Всего игр": total,
                 "С клубом": with_club,
+                "Всего игр": total,
                 "Соло / рандомы": solo,
                 "% с клубом": percent,
             }
         )
 
-    # Сортировка: сначала по проценту игр с клубом, затем по их количеству
-    report_rows.sort(key=lambda x: (x["% с клубом"], x["С клубом"]), reverse=True)
+    # Сортировка: сначала по количеству игр с клубом, затем по проценту и общему числу боёв
+    report_rows.sort(
+        key=lambda x: (x["С клубом"], x["% с клубом"], x["Всего игр"]),
+        reverse=True,
+    )
 
-    # Разделитель ";" и кодировка utf-8-sig — чтобы Excel открывал файл ровно по столбцам
     with open(REPORT_FILE, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(
             f,
             fieldnames=[
                 "Игрок",
                 "Тег",
-                "Всего игр",
                 "С клубом",
+                "Всего игр",
                 "Соло / рандомы",
                 "% с клубом",
             ],
@@ -193,15 +214,17 @@ def main() -> None:
             if not battle_time or (tag, battle_time) in seen_keys:
                 continue
 
-            battle = item.get("battle", {})
+            event = item.get("event") or {}
+            battle = item.get("battle") or {}
             battle_type = battle.get("type", "unknown")
 
             if IGNORE_FRIENDLY and battle_type == "friendly":
                 continue
+            if IGNORE_MAP_MAKER and event.get("id") == 0:
+                continue
 
-            mode = item.get("event", {}).get("mode") or battle.get("mode", "unknown")
+            mode = event.get("mode") or battle.get("mode", "unknown")
 
-            # Проверяем, есть ли в команде игрока другие участники клуба
             clubmates = []
             if "teams" in battle:
                 for team in battle["teams"]:
@@ -210,6 +233,11 @@ def main() -> None:
                         mates_tags = (team_tags & club_tags) - {tag}
                         clubmates = [members.get(m, m) for m in sorted(mates_tags)]
                         break
+            elif mode in PVE_COOP_MODES and "players" in battle:
+                player_tags = {p.get("tag") for p in battle["players"] if p.get("tag")}
+                if tag in player_tags:
+                    mates_tags = (player_tags & club_tags) - {tag}
+                    clubmates = [members.get(m, m) for m in sorted(mates_tags)]
 
             row = {
                 "battle_time": battle_time,
@@ -224,7 +252,6 @@ def main() -> None:
             all_rows.append(row)
             seen_keys.add((tag, battle_time))
 
-        # Небольшая пауза, чтобы не упереться в лимиты API
         time.sleep(0.4)
 
     save_matches(new_rows)
