@@ -1,0 +1,44 @@
+name: Brawl Stars Club Tracker
+
+on:
+  schedule:
+    # Запуск каждые 20 минут
+    - cron: "*/20 * * * *"
+  # Кнопка для ручного запуска и проверки
+  workflow_dispatch:
+  # Возможность запускать извне (например, через cron-job.org)
+  repository_dispatch:
+    types: [run-tracker]
+
+permissions:
+  contents: write
+
+jobs:
+  track:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Загрузить репозиторий
+        uses: actions/checkout@v4
+
+      - name: Настроить Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Установить зависимости
+        run: pip install requests
+
+      - name: Запустить сбор статистики
+        env:
+          BS_API_KEY: ${{ secrets.BS_API_KEY }}
+          CLUB_TAG: ${{ secrets.CLUB_TAG }}
+          USE_PROXY: "true"
+        run: python tracker.py
+
+      - name: Сохранить обновлённые файлы
+        run: |
+          git config user.name "Brawl Tracker Bot"
+          git config user.email "bot@users.noreply.github.com"
+          [ -f matches.csv ] && git add matches.csv
+          [ -f report.csv ] && git add report.csv
+          git diff --staged --quiet || (git commit -m "Обновление статистики клуба" && git push)
